@@ -25,20 +25,62 @@ const $=id=>document.getElementById(id), names=['挑理','司梨','Annie','梦�
 function brandedDialog(message,type='alert'){return new Promise(resolve=>{let d=$('brandDialog'),input=$('modalInput');$('modalMessage').textContent=message;input.hidden=type!=='prompt';input.value='';$('modalCancel').hidden=type==='alert';$('modalOk').textContent=type==='alert'?'知道了':'确认';d.returnValue='cancel';d.addEventListener('close',()=>resolve(type==='prompt'?(d.returnValue==='ok'?input.value:null):d.returnValue==='ok'),{once:true});d.showModal();if(type==='prompt')input.focus();else $('modalOk').focus()})}
 const notify=message=>brandedDialog(message), ask=message=>brandedDialog(message,'confirm'), enter=message=>brandedDialog(message,'prompt');
 const fmt=n=>Number(n.toFixed(2)), now=()=>new Date().toTimeString().slice(0,5), date=()=>{let d=new Date();return [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-')};
-const API='https://duvvgznkygzsokwuardc.supabase.co/rest/v1/rpc/tiaoli_api';
-const PUBLIC_KEY='sb_publishable_gBF6-rHfq5iibpkGVzwuiw_H38UzFV9';let store={},revision=0,admin=false,token=sessionStorage.getItem('tiaoli-supabase-admin-token')||'',queue=Promise.resolve(),pending=0,ready=false;let legacy={store:{},extraNames:[]};try{legacy.store=JSON.parse(localStorage.getItem('at-report-v1')||'{}');legacy.extraNames=JSON.parse(localStorage.getItem('at-report-extra-names')||'[]')}catch{}; $('day').value=date();$('start').value=now();const data=()=>{let d=store[$('day').value]??={rows:[],flex:{},sessions:[]};d.sessions??=[];return d};
-async function api(path,method='GET',payload){
- const action=path==='/state'?(method==='PUT'?'write':'read'):path.slice(1);
- const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),20000);
+const API='https://duvvgznkygzsokwuardc.supabase.co/rest/v1/rpc/tiaoli_auth_api';
+const PUBLIC_KEY='sb_publishable_gBF6-rHfq5iibpkGVzwuiw_H38UzFV9';let store={},revision=0,admin=false,token='',queue=Promise.resolve(),pending=0,ready=false;let legacy={store:{},extraNames:[]};try{legacy.store=JSON.parse(localStorage.getItem('at-report-v1')||'{}');legacy.extraNames=JSON.parse(localStorage.getItem('at-report-extra-names')||'[]')}catch{}; $('day').value=date();$('start').value=now();const data=()=>{let d=store[$('day').value]??={rows:[],flex:{},sessions:[]};d.sessions??=[];return d};
+const AUTH_BASE='https://duvvgznkygzsokwuardc.supabase.co';
+const AUTH_STORAGE='tiaoli-auth-session-v1';
+let authSession=null,adminName='',refreshPromise=null;
+try{authSession=JSON.parse(sessionStorage.getItem(AUTH_STORAGE)||'null')}catch{}
+token=authSession?.access_token||'';
+function rememberSession(s){
+ authSession=s?{access_token:s.access_token,refresh_token:s.refresh_token,expires_at:s.expires_at||Math.floor(Date.now()/1000)+s.expires_in}:null;
+ token=authSession?.access_token||'';
+ if(authSession)sessionStorage.setItem(AUTH_STORAGE,JSON.stringify(authSession));else sessionStorage.removeItem(AUTH_STORAGE);
+}
+async function requestJSON(url,body,bearer=''){
+ const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),20000);
  try{
-  const r=await fetch(API,{method:'POST',headers:{'Content-Type':'application/json',apikey:PUBLIC_KEY},body:JSON.stringify({action,payload:payload||{},session_token:token}),signal:controller.signal});
-  const j=await r.json();
-  if(!r.ok||j.error)throw Error(j.error||'云端暂时不可用，请稍后重试');
+  const r=await fetch(url,{method:'POST',headers:{apikey:PUBLIC_KEY,'Content-Type':'application/json',...(bearer?{Authorization:'Bearer '+bearer}:{})},body:JSON.stringify(body||{}),signal:controller.signal});
+  const text=await r.text();let j={};try{j=text?JSON.parse(text):{}}catch{throw Error('云端返回异常，请稍后重试')}
+  if(!r.ok||j.error){const e=Error(j.error_description||j.msg||j.message||j.error||'云端请求失败');e.status=r.status;throw e}
   return j;
  }catch(e){if(e.name==='AbortError'||e instanceof TypeError)throw Error('云端连接失败，请检查网络后重试');throw e}
- finally{clearTimeout(timeout)}
+ finally{clearTimeout(timer)}
 }
-function setRole(v){admin=v;document.body.classList.toggle('admin',v);$('roleStatus').textContent=v?'管理员 · 桃':'';$('roleStatus').hidden=!v;$('loginButton').hidden=v;$('logoutButton').hidden=!v;$('importLocal').hidden=!(v&&revision===0&&(Object.values(legacy.store).some(d=>d.rows?.length||d.sessions?.length||Object.keys(d.flex||{}).length)||legacy.extraNames.length));render()}
+async function freshToken(){
+ if(!authSession)return '';
+ if(authSession.expires_at>Date.now()/1000+60)return token;
+ if(!refreshPromise)refreshPromise=(async()=>{
+  try{rememberSession(await requestJSON(AUTH_BASE+'/auth/v1/token?grant_type=refresh_token',{refresh_token:authSession.refresh_token}));return token}
+  catch(e){if(e.status===400||e.status===401){rememberSession(null);setRole(false)}throw e}
+ })().finally(()=>{refreshPromise=null});
+ return refreshPromise;
+}
+async function api(path,method='GET',payload){
+ if(path==='/login'){
+  const email=await requestJSON(AUTH_BASE+'/rest/v1/rpc/tiaoli_login_email',{login_name:payload.username.trim()});
+  if(!email)throw Error('账号或密码错误，或尚未开通编辑权限');
+  let s;try{s=await requestJSON(AUTH_BASE+'/auth/v1/token?grant_type=password',{email,password:payload.password})}
+  catch(e){if(e.status===400||e.status===401)throw Error('账号或密码错误');throw e}
+  rememberSession(s);
+  const role=await api('/session');
+  if(!role.admin){try{await api('/logout','POST')}catch{}throw Error('此账号尚未开通编辑权限')}
+  return {token};
+ }
+ if(path==='/logout'){
+  try{const bearer=await freshToken();if(bearer)await requestJSON(AUTH_BASE+'/auth/v1/logout?scope=local',{},bearer)}
+  finally{rememberSession(null);adminName=''}
+  return {ok:true};
+ }
+ const action=path==='/state'?(method==='PUT'?'write':'read'):path.slice(1);
+ // Public reads stay available even when an administrator's session expires.
+ const bearer=action==='read'?'':await freshToken();
+ const j=await requestJSON(API,{action,payload:payload||{}},bearer);
+ if(action==='session')adminName=j.username||'';
+ return j;
+}
+
+function setRole(v){admin=v;document.body.classList.toggle('admin',v);$('roleStatus').textContent=v?'管理员 · '+adminName:'';$('roleStatus').hidden=!v;$('loginButton').hidden=v;$('logoutButton').hidden=!v;$('importLocal').hidden=!(v&&revision===0&&(Object.values(legacy.store).some(d=>d.rows?.length||d.sessions?.length||Object.keys(d.flex||{}).length)||legacy.extraNames.length));render()}
 async function refresh(){if(pending)return;try{let j=await api('/state');if(pending)return;if(!ready||j.revision!==revision){store=j.store;extraNames=j.extraNames;revision=j.revision;ready=true;renderNames();render()}$('syncStatus').textContent='共享报单已同步';}catch(e){$('syncStatus').textContent='云端连接失败，请稍后重试';}}
 const save=()=>{if(!admin||!ready)return;let snapshot=JSON.parse(JSON.stringify({store,extraNames}));pending++;$('syncStatus').textContent='正在保存…';queue=queue.then(async()=>{try{if(!admin||!ready)return;let j=await api('/state','PUT',{...snapshot,revision});revision=j.revision;$('syncStatus').textContent='共享报单已保存';$('importLocal').hidden=true}catch(e){$('syncStatus').textContent='保存失败：'+e.message;ready=false;setRole(false);await notify('保存失败，请重新登录并刷新后重试。'+e.message)}finally{pending--}})};
 
@@ -69,8 +111,8 @@ $('archive').onclick=async()=>{let d=data();if(!d.rows.length&&!Object.keys(d.fl
 function renderHistory(){let d=data(), sel=$('historyScope'), old=sel.value;sel.innerHTML='<option value="all">全天已归档汇总</option>'+d.sessions.map((s,i)=>'<option value="'+esc(s.id)+'">'+esc(sessionLabel(s,i))+'</option>').join('');if([...sel.options].some(o=>o.value===old))sel.value=old;let chosen=sel.value==='all'?d.sessions:d.sessions.filter(s=>s.id===sel.value), grouped=new Map();for(let s of chosen){for(let n of new Set([...s.rows.map(r=>r.name),...Object.keys(s.flex).filter(n=>total(s,n)>0)])){let g=grouped.get(n)||{name:n,rows:[],ranks:Array(10).fill(0),hours:0};let rs=s.rows.filter(r=>r.name===n);g.rows.push(...rs);g.hours+=rs.reduce((a,r)=>a+bill(duration(r)),0);ranks.forEach((_,i)=>g.ranks[i]+=Number(s.flex[n]?.[i]||0));grouped.set(n,g)}}let gs=[...grouped.values()], sum=0, fsum=0;let label=sel.options[sel.selectedIndex]?.textContent||'全天汇总';$('historyInfo').textContent='已归档 '+d.sessions.length+' 场 · 上方当前未归档记录不计入';$('receiptTitle').textContent='奥特曼 · '+label;$('receiptMeta').textContent=$('day').value+' · '+gs.length+' 位陪玩 · '+chosen.length+' 场';$('historyRows').innerHTML=gs.length?gs.map(g=>{let f=g.ranks.reduce((a,b)=>a+b,0);sum+=g.hours;fsum+=f;return '<tr><td><b>'+esc(g.name)+'</b></td><td>'+ (g.rows.map(r=>esc(r.start)+'–'+esc(r.end)).join('<br>')||'—')+'</td><td>'+fmt(g.hours)+' h</td><td>'+ (ranks.map((r,i)=>g.ranks[i]?r+' × '+g.ranks[i]:'').filter(Boolean).join('<br>')||'—')+'</td><td>'+f+'</td><td>'+fmt(f*.5)+' h</td><td><b>'+fmt(g.hours-f*.5)+' h</b></td></tr>'}).join(''):'<tr><td colspan="7" style="text-align:center;padding:24px;color:#967b88">暂无已归档报单</td></tr>';$('historyTotal').innerHTML=gs.length?'<tr><th>合计</th><th></th><th>'+fmt(sum)+' h</th><th></th><th>'+fsum+'</th><th>'+fmt(fsum*.5)+' h</th><th>'+fmt(sum-fsum*.5)+' h</th></tr>':''}
 $('clearArchive').onclick=async()=>{let d=data(),v=$('historyScope').value;if(!d.sessions.length){await notify('暂无可清除的归档');return}let all=v==='all',s=d.sessions.find(x=>x.id===v);if(!all&&!s)return;let label=all?'当天全部 '+d.sessions.length+' 场归档':sessionLabel(s,d.sessions.indexOf(s));if(!await ask('确定清除 '+label+'？此操作不可恢复，不影响上方正在登记的报单。'))return;d.sessions=all?[]:d.sessions.filter(x=>x.id!==v);save();$('historyScope').value='all';renderHistory()};
 $('historyScope').onchange=renderHistory;
-$('loginButton').onclick=()=>{$('loginError').textContent='';$('adminPass').value='';$('loginDialog').showModal()};$('cancelLogin').onclick=()=>$('loginDialog').close();$('loginForm').onsubmit=async e=>{e.preventDefault();$('loginError').textContent='登录中…';try{let j=await api('/login','POST',{username:$('adminUser').value,password:$('adminPass').value});token=j.token;sessionStorage.setItem('tiaoli-supabase-admin-token',token);$('adminPass').value='';await refresh();if(!ready)throw Error('数据连接失败');$('loginDialog').close();setRole(true)}catch(e){$('loginError').textContent=e.message}};
-$('logoutButton').onclick=async()=>{await queue;try{await api('/logout','POST')}catch{}token='';sessionStorage.removeItem('tiaoli-supabase-admin-token');setRole(false);await refresh()};
+$('loginButton').onclick=()=>{$('loginError').textContent='';$('adminPass').value='';$('loginDialog').showModal()};$('cancelLogin').onclick=()=>$('loginDialog').close();$('loginForm').onsubmit=async e=>{e.preventDefault();$('loginError').textContent='登录中…';try{let j=await api('/login','POST',{username:$('adminUser').value,password:$('adminPass').value});token=j.token;$('adminPass').value='';await refresh();if(!ready)throw Error('数据连接失败');$('loginDialog').close();setRole(true)}catch(e){$('loginError').textContent=e.message}};
+$('logoutButton').onclick=async()=>{await queue;try{await api('/logout','POST')}catch{}token='';rememberSession(null);setRole(false);await refresh()};
 $('importLocal').onclick=async()=>{if(!admin||revision!==0)return;if(!await ask('确认将本浏览器的旧报单记录导入云端？导入后所有访客均可查看。'))return;store=JSON.parse(JSON.stringify(legacy.store));extraNames=[...legacy.extraNames];save();await queue;renderNames();setRole(admin)};
 document.addEventListener('click',e=>{if(!admin&&e.target.closest('.admin-only,#archive,#clearArchive,#records button,#ranks button')){e.preventDefault();e.stopImmediatePropagation()}},true);
 document.addEventListener('change',e=>{if(!admin&&e.target.closest('#records input,#ranks input')){e.preventDefault();e.stopImmediatePropagation();render()}},true);
